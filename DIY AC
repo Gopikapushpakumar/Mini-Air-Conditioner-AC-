@@ -1,0 +1,236 @@
+#include <Arduino.h>
+#include <DHT.h>
+#include <LiquidCrystal_I2C.h>
+#include <BluetoothSerial.h>
+
+// ==================== PIN CONFIGURATION ====================
+#define DHT_PIN 4
+#define RELAY_1_PIN 25
+#define RELAY_2_PIN 26
+#define DHT_TYPE DHT22
+
+// ==================== CONSTANTS ====================
+#define LCD_COLS 16
+#define LCD_ROWS 2
+#define LCD_ADDRESS 0x27
+#define BT_NAME "PeltierAC"
+#define TEMP_DIFF_THRESHOLD 3.0  // Temperature difference to switch between 1 and 2 peltiers
+#define LCD_UPDATE_INTERVAL 2000  // ms
+#define BT_UPDATE_INTERVAL 30000  // ms
+
+// ==================== GLOBAL OBJECTS ====================
+DHT dht(DHT_PIN, DHT_TYPE);
+LiquidCrystal_I2C lcd(LCD_ADDRESS, LCD_COLS, LCD_ROWS);
+BluetoothSerial SerialBT;
+
+// ==================== GLOBAL VARIABLES ====================
+float currentTemp = 0.0;
+float currentHumidity = 0.0;
+float setpointTemp = 22.0;
+bool peltier1_enabled = false;
+bool peltier2_enabled = false;
+
+unsigned long lastLcdUpdate = 0;
+unsigned long lastBtUpdate = 0;
+
+// ==================== FUNCTION DECLARATIONS ====================
+void initializeHardware();
+void readDHT();
+void updateRelays();
+void updateLCD();
+void handleBluetoothCommands();
+void sendBluetoothStatus();
+void setRelayState(int relayPin, bool state);
+
+// ==================== SETUP ====================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  initializeHardware();
+
+  Serial.println("\n=== Peltier AC System Started ===");
+  Serial.println("Waiting for DHT22 stabilization...");
+  delay(2000);
+
+  updateLCD();
+}
+
+// ==================== MAIN LOOP ====================
+void loop() {
+  // Read sensors
+  readDHT();
+
+  // Update relay states based on temperature logic
+  updateRelays();
+
+  // Update LCD display (every 2 seconds)
+  if (millis() - lastLcdUpdate >= LCD_UPDATE_INTERVAL) {
+    updateLCD();
+    lastLcdUpdate = millis();
+  }
+
+  // Send Bluetooth status (every 30 seconds)
+  if (millis() - lastBtUpdate >= BT_UPDATE_INTERVAL) {
+    sendBluetoothStatus();
+    lastBtUpdate = millis();
+  }
+
+  // Handle incoming Bluetooth commands
+  handleBluetoothCommands();
+
+  delay(100);  // Small delay to prevent overwhelming the loop
+}
+
+// ==================== HARDWARE INITIALIZATION ====================
+void initializeHardware() {
+  // Initialize pins
+  pinMode(RELAY_1_PIN, OUTPUT);
+  pinMode(RELAY_2_PIN, OUTPUT);
+
+  // Set relays to off (HIGH = off for active-low relays, adjust if needed)
+  setRelayState(RELAY_1_PIN, false);
+  setRelayState(RELAY_2_PIN, false);
+
+  // Initialize DHT22
+  dht.begin();
+
+  // Initialize LCD
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+  lcd.print("PeltierAC Init");
+  delay(500);
+
+  // Initialize Bluetooth
+  SerialBT.begin(BT_NAME);
+  Serial.println("Bluetooth started: " + String(BT_NAME));
+}
+
+// ==================== SENSOR READING ====================
+void readDHT() {
+  // Read DHT22 values
+  float temp = dht.readTemperature();
+  float humidity = dht.readHumidity();
+
+  // Check if reading is valid
+  if (isnan(temp) || isnan(humidity)) {
+    Serial.println("Failed to read DHT22");
+    return;
+  }
+
+  // Update global variables
+  currentTemp = temp;
+  currentHumidity = humidity;
+
+  // Debug output
+  Serial.printf("Temp: %.1fC, Humidity: %.1f%%, Setpoint: %.1fC\n",
+                currentTemp, currentHumidity, setpointTemp);
+}
+
+// ==================== RELAY CONTROL LOGIC ====================
+void updateRelays() {
+  float tempDiff = currentTemp - setpointTemp;
+
+  // Zone 1: Temperature difference > THRESHOLD (need strong cooling)
+  if (tempDiff > TEMP_DIFF_THRESHOLD) {
+    // Both peltiers ON
+    setRelayState(RELAY_1_PIN, true);
+    setRelayState(RELAY_2_PIN, true);
+    peltier1_enabled = true;
+    peltier2_enabled = true;
+    Serial.println("Mode: DUAL PELTIER (strong cooling)");
+  }
+  // Zone 2: Temperature close to setpoint (light cooling)
+  else if (currentTemp > setpointTemp && tempDiff <= TEMP_DIFF_THRESHOLD) {
+    // Single peltier ON
+    setRelayState(RELAY_1_PIN, true);
+    setRelayState(RELAY_2_PIN, false);
+    peltier1_enabled = true;
+    peltier2_enabled = false;
+    Serial.println("Mode: SINGLE PELTIER (light cooling)");
+  }
+  // Zone 3: Temperature at or below setpoint (no cooling needed)
+  else {
+    // Both peltiers OFF
+    setRelayState(RELAY_1_PIN, false);
+    setRelayState(RELAY_2_PIN, false);
+    peltier1_enabled = false;
+    peltier2_enabled = false;
+    Serial.println("Mode: IDLE (target reached)");
+  }
+}
+
+// ==================== RELAY STATE SETTER ====================
+void setRelayState(int relayPin, bool state) {
+  // Active HIGH relay module (HIGH = ON, LOW = OFF)
+  // If you have active LOW relay module, swap HIGH/LOW
+  digitalWrite(relayPin, state ? HIGH : LOW);
+}
+
+// ==================== LCD DISPLAY UPDATE ====================
+void updateLCD() {
+  lcd.clear();
+
+  // Line 1: Temperature and Humidity
+  lcd.setCursor(0, 0);
+  lcd.printf("T:%.1fC H:%.0f%%", currentTemp, currentHumidity);
+
+  // Line 2: Setpoint and Peltier Status
+  lcd.setCursor(0, 1);
+  lcd.printf("Set:%.1fC P1:%s P2:%s",
+            setpointTemp,
+            peltier1_enabled ? "ON" : "OF",
+            peltier2_enabled ? "ON" : "OF");
+}
+
+// ==================== BLUETOOTH COMMAND HANDLER ====================
+void handleBluetoothCommands() {
+  if (SerialBT.available()) {
+    String command = SerialBT.readStringUntil('\n');
+    command.trim();
+
+    Serial.println("BT Command: " + command);
+
+    // Parse SET_TEMP command
+    if (command.startsWith("SET_TEMP:")) {
+      String tempStr = command.substring(9);
+      float newTemp = tempStr.toFloat();
+
+      // Validate temperature range (10-35°C)
+      if (newTemp >= 10.0 && newTemp <= 35.0) {
+        setpointTemp = newTemp;
+        Serial.println("Setpoint updated to: " + String(setpointTemp, 1) + "C");
+        SerialBT.println("OK:TEMP_SET:" + String(setpointTemp, 1));
+        updateLCD();
+      } else {
+        SerialBT.println("ERROR:TEMP_OUT_OF_RANGE");
+        Serial.println("Temperature out of valid range (10-35C)");
+      }
+    }
+    // Parse GET_INFO command
+    else if (command == "GET_INFO") {
+      sendBluetoothStatus();
+    }
+    // Unknown command
+    else {
+      SerialBT.println("ERROR:UNKNOWN_COMMAND");
+      SerialBT.println("Available: SET_TEMP:XX.X, GET_INFO");
+    }
+  }
+}
+
+// ==================== BLUETOOTH STATUS TRANSMITTER ====================
+void sendBluetoothStatus() {
+  // JSON format status message
+  String status = "{";
+  status += "\"temp\":" + String(currentTemp, 1) + ",";
+  status += "\"humidity\":" + String(currentHumidity, 1) + ",";
+  status += "\"setpoint\":" + String(setpointTemp, 1) + ",";
+  status += "\"peltier1\":" + String(peltier1_enabled ? "true" : "false") + ",";
+  status += "\"peltier2\":" + String(peltier2_enabled ? "true" : "false");
+  status += "}";
+
+  SerialBT.println(status);
+  Serial.println("BT Status sent: " + status);
+}
